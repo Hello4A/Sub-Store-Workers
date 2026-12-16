@@ -74,25 +74,36 @@ export function subStoreTransformPlugin() {
     }
 
     function precompilePeggyParser(contents, id, pluginContext) {
-        const match = /const\s+grammars\s*=\s*String\.raw`([\s\S]*?)`;/.exec(contents);
+        const grammarPattern = /const\s+grammars\s*=\s*String\.raw`([\s\S]*?)`;/;
+        const importPattern = /^\s*import\s+peggy\s+from\s+['"]peggy['"]\s*;[ \t]*$/m;
+        const generatePattern = /\bpeggy\s*\.\s*generate\s*\(\s*grammars\s*\)/g;
+        const match = grammarPattern.exec(contents);
         if (!match) {
-            pluginContext.error(`[sub-store-transform] ${id} Peggy parser 预编译失败：未找到 grammars`);
+            // 手写解析器不依赖 Peggy，保留原始实现。
+            if (/\bpeggy\s*\.\s*generate\b|\bfrom\s*['"]peggy['"]/.test(contents)) {
+                pluginContext.error(`[sub-store-transform] ${id} Peggy parser 预编译失败：未找到 grammars`);
+            }
+            return contents;
         }
 
+        if (!importPattern.test(contents) || !generatePattern.test(contents)) {
+            pluginContext.error(`[sub-store-transform] ${id} Peggy parser 预编译失败：未匹配导入或生成调用`);
+        }
+        generatePattern.lastIndex = 0;
         const parserSource = peggy.generate(match[1], {
             output: 'source',
             format: 'bare',
         });
 
-        const output = `// __SUB_STORE_WORKERS_PATCH__PEGGY_PRECOMPILED_PARSER__
-const parser = ${parserSource};
-
-export default function getParser() {
-    return parser;
-}
-`;
-        if (output.includes('peggy.generate')) {
-            pluginContext.error(`[sub-store-transform] ${id} Peggy parser 预编译失败：仍包含 peggy.generate`);
+        // 只替换 grammar 和运行时编译调用，保留导出、辅助函数及 parse 包装逻辑。
+        const output = contents
+            .replace(importPattern, '')
+            .replace(generatePattern, '__subStorePrecompiledPeggyParser')
+            .replace(grammarPattern, () =>
+                `// __SUB_STORE_WORKERS_PATCH__PEGGY_PRECOMPILED_PARSER__\nconst __subStorePrecompiledPeggyParser = ${parserSource};`,
+            );
+        if (/\bpeggy\s*\.\s*generate\b|\bfrom\s*['"]peggy['"]/.test(output)) {
+            pluginContext.error(`[sub-store-transform] ${id} Peggy parser 预编译失败：仍包含运行时 Peggy 依赖`);
         }
         return output;
     }
@@ -143,10 +154,7 @@ export default function getParser() {
                 }
             }
 
-            if (
-                id.includes('sub-store/backend/src/core/proxy-utils/parsers/peggy/') &&
-                contents.includes('const grammars = String.raw')
-            ) {
+            if (id.includes('sub-store/backend/src/core/proxy-utils/parsers/peggy/')) {
                 contents = precompilePeggyParser(contents, id, this);
             }
 
